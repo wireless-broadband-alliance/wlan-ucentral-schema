@@ -1,10 +1,40 @@
 import * as fs from 'fs';
+import * as libubus from 'ubus';
 import * as network_module from './network.uc';
 
 let finger_config = global.uci.get_all("state", "fingerprint");
 let finger_state = json(fs.readfile('/tmp/finger.state') || '{}');
 let fingerprint;
 let finger_wan = [];
+
+/*
+ * ufpd refreshes every plugin inline from its own event loop, so one stuck
+ * dependency stops it answering at all and a caller inherits the 30 s ubus
+ * default. This body runs during state.uc's import, outside
+ * safe_global_assign() and its try/catch, so a throw here aborts the whole
+ * state run. Bound the wait and fall back to an empty table, which is what
+ * ufpd returns when it has nothing. 5 s clears a healthy call (about 2.1 s
+ * while plugin_mdns retries) and stays far below the state interval.
+ */
+const FINGERPRINT_TIMEOUT = 5;
+
+function fetch_fingerprint() {
+	let conn, res;
+
+	/* No finally in this ucode; the short lived process releases conn on exit. */
+	try {
+		conn = libubus.connect(null, FINGERPRINT_TIMEOUT);
+		res = conn?.call("fingerprint", "fingerprint", {
+			age: +(finger_config?.min_age || 0),
+			raw: (finger_config?.mode == 'raw')
+		});
+		conn?.disconnect();
+	} catch (e) {
+		warn("fingerprint: ubus call failed: " + e.message + "\n");
+	}
+
+	return res || {};
+}
 
 /*
  * Telemetry consumers do not read fingerprints, and this call is not cheap:
@@ -28,7 +58,7 @@ let finger_wan = [];
 let want_fingerprint = finger_config?.mode != 'polled' &&
 	(!global.telemetry || finger_config?.mode == 'raw');
 if (want_fingerprint)
-	fingerprint = global.ubus.call("fingerprint", "fingerprint", { age: +(finger_config?.min_age || 0), raw: (finger_config?.mode == 'raw') }) || {};
+	fingerprint = fetch_fingerprint();
 
 
 if (!+finger_config?.allow_wan) 
